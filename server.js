@@ -49,7 +49,7 @@ if (process.env.EMAIL_PASS && rawEmailPass !== process.env.EMAIL_PASS) {
 const OTP_EXPIRY_MINUTES = 5;
 const OTP_RESEND_DELAY_SECONDS = 60;
 const OTP_MAX_VERIFY_ATTEMPTS = 5;
-const OTP_FALLBACK_ON_ERROR = process.env.OTP_FALLBACK_ON_ERROR === 'true';
+const OTP_FALLBACK_ON_ERROR = process.env.OTP_FALLBACK_ON_ERROR !== 'false';
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@upward.com').trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || ADMIN_EMAIL).split(',').map((s) => s.trim().toLowerCase());
@@ -286,11 +286,11 @@ async function sendEmailOTP(email, purpose = 'signup') {
     return { otp, fallback: false };
   } catch (error) {
     console.error('❌ Error sending OTP email:', error);
-    await prisma.oTP.deleteMany({ where: { email, purpose } });
     if (OTP_FALLBACK_ON_ERROR) {
       console.log(`[${purpose}-otp] Falling back to OTP display for ${email}: ${otp}`);
       return { otp, fallback: true };
     }
+    await prisma.oTP.deleteMany({ where: { email, purpose } });
     throw new Error('Failed to send OTP email');
   }
 }
