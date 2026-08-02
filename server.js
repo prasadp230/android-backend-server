@@ -1,12 +1,26 @@
 const path = require('path');
-require('dotenv').config({ path: path.resolve(__dirname, '..', '.env.local') });
+const fs = require('fs');
+const dotenv = require('dotenv');
+const envCandidates = [
+  path.resolve(__dirname, '.env.local'),
+  path.resolve(__dirname, '.env'),
+  path.resolve(__dirname, '..', '.env.local'),
+  path.resolve(__dirname, '..', '.env'),
+];
+
+for (const envPath of envCandidates) {
+  if (fs.existsSync(envPath)) {
+    dotenv.config({ path: envPath });
+    break;
+  }
+}
+
 const express = require('express');
 const bodyParser = require('body-parser');
 const cors = require('cors');
 const cron = require('node-cron');
 const bcrypt = require('bcryptjs');
 const multer = require('multer');
-const fs = require('fs');
 const { prisma } = require('./prisma');
 const crypto = require('crypto');
 const nodemailer = require('nodemailer');
@@ -35,6 +49,7 @@ if (process.env.EMAIL_PASS && rawEmailPass !== process.env.EMAIL_PASS) {
 const OTP_EXPIRY_MINUTES = 5;
 const OTP_RESEND_DELAY_SECONDS = 60;
 const OTP_MAX_VERIFY_ATTEMPTS = 5;
+const OTP_FALLBACK_ON_ERROR = process.env.OTP_FALLBACK_ON_ERROR === 'true';
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@upward.com').trim();
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || ADMIN_EMAIL).split(',').map((s) => s.trim().toLowerCase());
@@ -228,7 +243,7 @@ async function sendEmailOTP(email, purpose = 'signup') {
 
   if (!emailConfigured) {
     console.log(`[${purpose}-otp] Email sender is not configured. OTP for ${email}: ${otp}`);
-    throw new Error('Email sender is not configured. Set EMAIL_USER and EMAIL_PASS to send OTP via admin mail.');
+    return { otp, fallback: true };
   }
 
   const transporter = nodemailer.createTransport({
@@ -262,10 +277,14 @@ async function sendEmailOTP(email, purpose = 'signup') {
   try {
     await transporter.sendMail(mailOptions);
     console.log(`✅ OTP email sent to ${email}`);
-    return otp;
+    return { otp, fallback: false };
   } catch (error) {
     console.error('❌ Error sending OTP email:', error);
     await prisma.oTP.deleteMany({ where: { email, purpose } });
+    if (OTP_FALLBACK_ON_ERROR) {
+      console.log(`[${purpose}-otp] Falling back to OTP display for ${email}: ${otp}`);
+      return { otp, fallback: true };
+    }
     throw new Error('Failed to send OTP email');
   }
 }
@@ -504,17 +523,22 @@ app.post('/api/admin/add-balance', async (req, res) => {
 
   if (!user) return res.status(404).json({ error: 'User not found' });
 
-  const updatedUser = await prisma.user.update({ where: { id: user.id }, data: { balance: { increment: Number(amount) } } });
+  const numericAmount = Number(amount);
+  if (numericAmount < 0 && user.balance + numericAmount < 0) {
+    return res.status(400).json({ error: 'Insufficient user balance for deduction' });
+  }
+
+  const updatedUser = await prisma.user.update({ where: { id: user.id }, data: { balance: { increment: numericAmount } } });
 
   const transaction = await prisma.transaction.create({
     data: {
       id: createId(),
-      type: 'deposit',
-      amount: Number(amount),
+      type: numericAmount >= 0 ? 'deposit' : 'withdraw',
+      amount: numericAmount,
       status: 'successful',
-      paymentMethod: 'admin_credit',
-      description: reason || 'Admin credited balance',
-      transactionId: `ADMIN-CREDIT-${Date.now()}`,
+      paymentMethod: numericAmount >= 0 ? 'admin_credit' : 'admin_debit',
+      description: reason || (numericAmount >= 0 ? 'Admin credited balance' : 'Admin deducted balance'),
+      transactionId: `ADMIN-${numericAmount >= 0 ? 'CREDIT' : 'DEBIT'}-${Date.now()}`,
       userId: updatedUser.id,
     },
   });
@@ -1240,15 +1264,16 @@ app.post('/api/register/send-otp', async (req, res) => {
   }
 
   try {
-    await sendEmailOTP(email, purpose);
+    const result = await sendEmailOTP(email, purpose);
+    const response = { message: 'OTP sent to your email address.' };
+    if (result && result.fallback && result.otp) {
+      response.fallbackOtp = result.otp;
+    }
+    return res.json(response);
   } catch (error) {
     console.error(`[${purpose}-otp] Failed to send email`, error);
     return res.status(500).json({ error: 'Unable to send verification email right now.' });
   }
-
-  res.json({
-    message: 'OTP sent to your email address.',
-  });
 });
 
 app.post('/api/register/verify-otp', async (req, res) => {
