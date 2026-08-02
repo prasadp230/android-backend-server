@@ -33,7 +33,7 @@ async function getHolidaysInRange(startDate, endDate) {
     where: {
       date: {
         gte: start,
-        lt: end,
+        lt: addIndiaDays(end, 1),
       },
     },
   });
@@ -51,7 +51,7 @@ async function getTradingDates(startDate, endDate) {
   const end = toIndiaMidnight(endDate);
   const holidaySet = await getHolidaysInRange(startDate, endDate);
 
-  while (current < end) {
+  while (current <= end) {
     if (isTradingDate(current, holidaySet)) {
       dates.push(new Date(current));
     }
@@ -97,22 +97,35 @@ function calculateDailyProfit(totalProfit, workingDays) {
   return roundToTwo(totalProfit / workingDays);
 }
 
+function getIndiaMinutes(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(date);
+  const hour = Number(parts.find((part) => part.type === 'hour')?.value || 0);
+  const minute = Number(parts.find((part) => part.type === 'minute')?.value || 0);
+  return hour * 60 + minute;
+}
+
 async function isTradingDay(date) {
   const normalized = toIndiaMidnight(date);
   const holidaySet = await getHolidaysInRange(normalized, addIndiaDays(normalized, 1));
   return isTradingDate(normalized, holidaySet);
 }
 
-async function acquireProcessingLock(timeoutSeconds = 5) {
-  const [result] = await prisma.$queryRaw`SELECT GET_LOCK(${EARNINGS_PROCESSOR_LOCK}, ${timeoutSeconds}) AS locked`;
-  return Boolean(result?.locked === 1 || result?.locked === '1' || result?.locked === 1);
+let earningsProcessorRunning = false;
+
+async function acquireProcessingLock() {
+  if (earningsProcessorRunning) return false;
+  earningsProcessorRunning = true;
+  return true;
 }
 
 async function releaseProcessingLock() {
-  await prisma.$queryRaw`SELECT RELEASE_LOCK(${EARNINGS_PROCESSOR_LOCK})`;
+  earningsProcessorRunning = false;
 }
-
-const EARNINGS_PROCESSOR_LOCK = 'investment_earnings_processor';
 
 async function processDailyInvestmentEarnings() {
   const lockAcquired = await acquireProcessingLock(5);
@@ -122,11 +135,11 @@ async function processDailyInvestmentEarnings() {
   }
 
   try {
-    const todayIndia = toIndiaMidnight(new Date());
-    if (!(await isTradingDay(todayIndia))) {
-      console.log('[earnings] Today is not a trading day in India, skipping credit run.');
+    if (getIndiaMinutes() < 15 * 60) {
       return;
     }
+
+    const todayIndia = toIndiaMidnight(new Date());
 
     const activeInvestments = await prisma.transaction.findMany({
       where: {
@@ -141,9 +154,14 @@ async function processDailyInvestmentEarnings() {
         const endAt = investment.investmentEndAt ? toIndiaMidnight(investment.investmentEndAt) : await getTradingEndDateForWorkingDays(startAt, investment.workingDays || 30);
         const tradingDates = await getTradingDates(startAt, endAt);
         const workingDays = tradingDates.length;
-        const investmentDetails = typeof investment.investmentDetails === 'string'
-          ? JSON.parse(investment.investmentDetails || '{}')
-          : investment.investmentDetails || {};
+        let investmentDetails = investment.investmentDetails || {};
+        if (typeof investmentDetails === 'string') {
+          try {
+            investmentDetails = JSON.parse(investmentDetails || '{}');
+          } catch {
+            investmentDetails = {};
+          }
+        }
         const totalProfit = calculateTotalProfit(Number(investment.amount || 0), Number(investment.returnPercent || investmentDetails.returnPercent || 0));
         if (!workingDays || totalProfit <= 0) {
           continue;
@@ -220,5 +238,6 @@ module.exports = {
   getTradingEndDateForWorkingDays,
   calculateTotalProfit,
   calculateDailyProfit,
+  getIndiaMinutes,
   processDailyInvestmentEarnings,
 };

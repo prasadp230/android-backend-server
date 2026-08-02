@@ -1,13 +1,16 @@
 const appContent = document.getElementById('app-content');
 
 let adminToken = localStorage.getItem('adminToken') || '';
-let currentView = 'home';
+let currentView = 'login';
+let currentAuthView = 'login'; // 'login', 'signup', '2fa', '2fa-setup'
+let pending2faAdminId = '';
 let currentTransactionStatus = 'all';
 let currentPendingTab = 'deposit';
 let currentUsersPage = 1;
 let currentUsersSearch = '';
 let currentUsersFilter = 'all';
 let currentUsersData = [];
+let currentAdminId = localStorage.getItem('adminId') || '';
 const REFRESH_INTERVAL = 30000;
 let autoRefreshTimer = null;
 const PAGE_SIZE = 8;
@@ -18,7 +21,7 @@ function apiUrl(path) {
   if (configuredBase) {
     return `${configuredBase.replace(/\/$/, '')}${normalizedPath}`;
   }
-  if (window.location.port === '4001') {
+  if (window.location.protocol === 'file:' || (window.location.hostname === 'localhost' && !['4000', '4001'].includes(window.location.port))) {
     return `http://localhost:4000${normalizedPath}`;
   }
   return normalizedPath;
@@ -28,6 +31,16 @@ function fetchWithAuth(url, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
   if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
   return fetch(apiUrl(url), Object.assign({}, opts, { headers }));
+}
+
+async function readResponse(response) {
+  const text = await response.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: text.replace(/<[^>]*>/g, '').trim() || `Request failed (${response.status})` };
+  }
 }
 
 function createToast(message, type = 'success') {
@@ -85,6 +98,21 @@ function getInitialTheme() {
 
 function renderLogin() {
   currentView = 'login';
+  
+  if (currentAuthView === '2fa') {
+    renderTwoFactorVerify();
+  } else if (currentAuthView === '2fa-setup') {
+    renderTwoFactorSetup();
+  } else if (currentAuthView === 'signup') {
+    renderSignup();
+  } else if (currentAuthView === 'reset') {
+    renderReset();
+  } else {
+    renderLoginForm();
+  }
+}
+
+function renderLoginForm() {
   appContent.innerHTML = `
     <div class="auth-shell">
       <div class="auth-card">
@@ -92,39 +120,465 @@ function renderLogin() {
         <h1>Sign in to the finance control center</h1>
         <p>Manage approvals, users, balances, and payment configuration with a premium admin experience.</p>
         <div class="input-group">
-          <label for="admin-email">Email</label>
-          <input id="admin-email" type="email" placeholder="admin@example.com" />
+          <label for="admin-username">Username</label>
+          <input id="admin-username" type="text" placeholder="admin" />
         </div>
         <div class="input-group">
           <label for="admin-password">Password</label>
           <input id="admin-password" type="password" placeholder="••••••••" />
         </div>
-        <button class="button full" id="admin-login">Sign in</button>
+        <button class="button full" id="admin-login-btn">Sign in</button>
+        <p style="text-align: center; margin-top: 16px; font-size: 14px;">
+          <button id="toggle-reset-btn" class="button secondary" style="padding: 0; border: none; background: none; color: #1e88e5; text-decoration: underline; cursor: pointer; font-size: 14px;">Forgot password?</button>
+        </p>
+        <p style="text-align: center; margin-top: 16px; font-size: 14px;">
+          New here? <button id="toggle-signup-btn" class="button secondary" style="padding: 0; border: none; background: none; color: #1e88e5; text-decoration: underline; cursor: pointer; font-size: 14px;">Create account</button>
+        </p>
       </div>
     </div>
   `;
 
-  document.getElementById('admin-login').addEventListener('click', async () => {
-    const email = document.getElementById('admin-email').value.trim();
+  document.getElementById('admin-login-btn').addEventListener('click', async () => {
+    const username = document.getElementById('admin-username').value.trim();
     const password = document.getElementById('admin-password').value.trim();
-    if (!email || !password) return showAlert('Enter email and password');
+    if (!username || !password) return showAlert('Enter username and password');
 
     try {
       const response = await fetch(apiUrl('/api/admin/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ username, password }),
       });
-      const data = await response.json();
+      const data = await readResponse(response);
       if (!response.ok) throw new Error(data.error || 'Auth failed');
-      adminToken = data.token;
-      localStorage.setItem('adminToken', adminToken);
-      renderApp();
-      createToast('Welcome back, admin.', 'success');
+      
+      if (data.requires2fa) {
+        pending2faAdminId = data.adminId || '';
+        currentAdminId = data.adminId || currentAdminId;
+        if (currentAdminId) localStorage.setItem('adminId', currentAdminId);
+        currentAuthView = '2fa';
+        renderLogin();
+      } else {
+        adminToken = data.token;
+        currentAdminId = data.admin?.id || data.adminId || currentAdminId;
+        localStorage.setItem('adminToken', adminToken);
+        if (currentAdminId) localStorage.setItem('adminId', currentAdminId);
+        currentAuthView = 'login';
+        renderApp();
+        createToast('Welcome back, admin.', 'success');
+      }
     } catch (err) {
       showAlert(err.message || 'Login failed');
     }
   });
+
+  document.getElementById('toggle-reset-btn').addEventListener('click', () => {
+    currentAuthView = 'reset';
+    renderLogin();
+  });
+
+  document.getElementById('toggle-signup-btn').addEventListener('click', () => {
+    currentAuthView = 'signup';
+    renderLogin();
+  });
+}
+
+function renderSignup() {
+  appContent.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div class="auth-badge">CREATE ADMIN ACCOUNT</div>
+        <h1>Set up your admin account</h1>
+        <p>Create an account to manage the finance control center.</p>
+        <div class="input-group">
+          <label for="signup-username">Username</label>
+          <input id="signup-username" type="text" placeholder="admin" />
+        </div>
+        <div class="input-group">
+          <label for="signup-password">Password</label>
+          <input id="signup-password" type="password" placeholder="••••••••" />
+        </div>
+        <div class="input-group">
+          <label for="signup-confirm">Confirm Password</label>
+          <input id="signup-confirm" type="password" placeholder="••••••••" />
+        </div>
+        <div class="input-group">
+          <label for="signup-secret-key">Admin secret key</label>
+          <input id="signup-secret-key" type="password" placeholder="Enter the admin secret key" />
+        </div>
+        <button class="button full" id="admin-signup-btn">Create Account</button>
+        <p style="text-align: center; margin-top: 16px; font-size: 14px;">
+          Already have an account? <button id="toggle-login-btn" class="button secondary" style="padding: 0; border: none; background: none; color: #1e88e5; text-decoration: underline; cursor: pointer; font-size: 14px;">Sign in</button>
+        </p>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('admin-signup-btn').addEventListener('click', async () => {
+    const username = document.getElementById('signup-username').value.trim();
+    const password = document.getElementById('signup-password').value.trim();
+    const confirm = document.getElementById('signup-confirm').value.trim();
+    const creationKey = document.getElementById('signup-secret-key').value.trim();
+    
+    if (!username || !password) return showAlert('Enter username and password');
+    if (password !== confirm) return showAlert('Passwords do not match');
+    if (password.length < 6) return showAlert('Password must be at least 6 characters');
+    if (!creationKey) return showAlert('Enter the admin secret key');
+
+    try {
+      const response = await fetch(apiUrl('/api/admin/signup'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, creationKey }),
+      });
+      const data = await readResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Signup failed');
+
+      renderSignupSuccess(data.secretKey);
+    } catch (err) {
+      showAlert(err.message || 'Signup failed');
+    }
+  });
+
+  document.getElementById('toggle-login-btn').addEventListener('click', () => {
+    currentAuthView = 'login';
+    renderLogin();
+  });
+}
+
+function renderSignupSuccess(secretKey) {
+  appContent.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div class="auth-badge">ADMIN CREATED</div>
+        <h1>Admin account created</h1>
+        <p>Copy this admin secret key and keep it safe. You will need it for admin signup and reset.</p>
+        <div class="input-group">
+          <label for="created-secret-key">Admin Secret Key</label>
+          <input id="created-secret-key" type="text" readonly value="${secretKey}" />
+        </div>
+        <button class="button full" id="copy-secret-key-btn">Copy key</button>
+        <p style="text-align: center; margin-top: 16px; font-size: 14px;">
+          <button id="signup-success-login-btn" class="button secondary" style="padding: 0; border: none; background: none; color: #1e88e5; text-decoration: underline; cursor: pointer; font-size: 14px;">Back to login</button>
+        </p>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('copy-secret-key-btn').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(secretKey);
+      showAlert('Secret key copied to clipboard.', 'ok');
+    } catch (err) {
+      showAlert('Unable to copy key. Copy it manually.', 'ok');
+    }
+  });
+
+  document.getElementById('signup-success-login-btn').addEventListener('click', () => {
+    currentAuthView = 'login';
+    renderLogin();
+  });
+}
+
+function renderReset() {
+  appContent.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div class="auth-badge">RESET ADMIN PASSWORD</div>
+        <h1>Reset admin credentials</h1>
+        <p>Enter your admin username, the secret key, and a new password.</p>
+        <div class="input-group">
+          <label for="reset-username">Username</label>
+          <input id="reset-username" type="text" placeholder="admin" />
+        </div>
+        <div class="input-group">
+          <label for="reset-password">New password</label>
+          <input id="reset-password" type="password" placeholder="••••••••" />
+        </div>
+        <div class="input-group">
+          <label for="reset-confirm">Confirm new password</label>
+          <input id="reset-confirm" type="password" placeholder="••••••••" />
+        </div>
+        <div class="input-group">
+          <label for="reset-secret-key">Admin secret key</label>
+          <input id="reset-secret-key" type="password" placeholder="Enter the admin secret key" />
+        </div>
+        <button class="button full" id="admin-reset-btn">Reset Password</button>
+        <p style="text-align: center; margin-top: 16px; font-size: 14px;">
+          <button id="reset-back-btn" class="button secondary" style="padding: 0; border: none; background: none; color: #1e88e5; text-decoration: underline; cursor: pointer; font-size: 14px;">Back to login</button>
+        </p>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('admin-reset-btn').addEventListener('click', async () => {
+    const username = document.getElementById('reset-username').value.trim();
+    const password = document.getElementById('reset-password').value.trim();
+    const confirm = document.getElementById('reset-confirm').value.trim();
+    const secretKey = document.getElementById('reset-secret-key').value.trim();
+
+    if (!username || !password || !secretKey) return showAlert('Enter username, new password, and secret key');
+    if (password !== confirm) return showAlert('Passwords do not match');
+    if (password.length < 6) return showAlert('Password must be at least 6 characters');
+
+    try {
+      const response = await fetch(apiUrl('/api/admin/password-reset'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, secretKey }),
+      });
+      const data = await readResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Password reset failed');
+
+      showAlert(data.message || 'Password reset successful', 'ok');
+      setTimeout(() => {
+        currentAuthView = 'login';
+        renderLogin();
+      }, 2500);
+    } catch (err) {
+      showAlert(err.message || 'Password reset failed');
+    }
+  });
+
+  document.getElementById('reset-back-btn').addEventListener('click', () => {
+    currentAuthView = 'login';
+    renderLogin();
+  });
+}
+
+function renderTwoFactorVerify() {
+  appContent.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div class="auth-badge">VERIFY IDENTITY</div>
+        <h1>Two-factor authentication</h1>
+        <p>Enter the 6-digit code from your authenticator app.</p>
+        <div class="input-group">
+          <label for="2fa-code">Verification Code</label>
+          <input id="2fa-code" type="text" inputmode="numeric" placeholder="000000" maxlength="6" />
+        </div>
+        <button class="button full" id="verify-2fa-btn">Verify</button>
+        <p style="text-align: center; margin-top: 16px; font-size: 14px;">
+          <button id="2fa-back-btn" class="button secondary" style="padding: 0; border: none; background: none; color: #1e88e5; text-decoration: underline; cursor: pointer; font-size: 14px;">Back to login</button>
+        </p>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('verify-2fa-btn').addEventListener('click', async () => {
+    const code = document.getElementById('2fa-code').value.trim();
+    if (!code || code.length !== 6) return showAlert('Enter valid 6-digit code');
+
+    try {
+      const response = await fetch(apiUrl('/api/admin/2fa/verify'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminId: pending2faAdminId, code }),
+      });
+      const data = await readResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Verification failed');
+      
+      adminToken = data.token;
+      currentAdminId = data.admin?.id || data.adminId || pending2faAdminId || currentAdminId;
+      localStorage.setItem('adminToken', adminToken);
+      if (currentAdminId) localStorage.setItem('adminId', currentAdminId);
+      pending2faAdminId = '';
+      currentAuthView = 'login';
+      renderApp();
+      createToast('Welcome back, admin.', 'success');
+    } catch (err) {
+      showAlert(err.message || 'Verification failed');
+    }
+  });
+
+  document.getElementById('2fa-back-btn').addEventListener('click', () => {
+    pending2faAdminId = '';
+    currentAuthView = 'login';
+    renderLogin();
+  });
+}
+
+function renderTwoFactorSetup() {
+  appContent.innerHTML = `
+    <div class="auth-shell">
+      <div class="auth-card">
+        <div class="auth-badge">SETUP 2FA</div>
+        <h1>Enable two-factor authentication</h1>
+        <p>Scan the QR code with your authenticator app and verify the code.</p>
+        <div id="qr-container" style="text-align: center; margin: 20px 0; padding: 20px; background: #f5f5f5; border-radius: 8px;">
+          Loading QR code...
+        </div>
+        <div class="input-group">
+          <label for="setup-code">Verification Code</label>
+          <input id="setup-code" type="text" inputmode="numeric" placeholder="000000" maxlength="6" />
+        </div>
+        <button class="button full" id="enable-2fa-btn">Enable 2FA</button>
+      </div>
+    </div>
+  `;
+
+  loadQRCode();
+
+  document.getElementById('enable-2fa-btn').addEventListener('click', async () => {
+    const code = document.getElementById('setup-code').value.trim();
+    if (!code || code.length !== 6) return showAlert('Enter valid 6-digit code');
+
+    try {
+      const secret = document.getElementById('qr-container').getAttribute('data-secret');
+      const response = await fetch(apiUrl('/api/admin/2fa/enable'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminId: pending2faAdminId, code, secret }),
+      });
+      const data = await readResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Failed to enable 2FA');
+      
+      showAlert('2FA enabled successfully', 'ok');
+      setTimeout(() => {
+        pending2faAdminId = '';
+        currentAuthView = 'login';
+        renderLogin();
+      }, 2000);
+    } catch (err) {
+      showAlert(err.message || 'Failed to enable 2FA');
+    }
+  });
+}
+
+async function loadQRCode() {
+  try {
+    const response = await fetch(apiUrl('/api/admin/2fa/setup'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminId: pending2faAdminId }),
+    });
+    const data = await readResponse(response);
+    if (!response.ok) throw new Error(data.error || 'Failed to setup 2FA');
+
+    const container = document.getElementById('qr-container');
+    container.setAttribute('data-secret', data.secret);
+    
+    const qrCodeScript = document.createElement('script');
+    qrCodeScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js';
+    qrCodeScript.onload = () => {
+      container.innerHTML = '';
+      new QRCode(container, {
+        text: data.otpauthUrl,
+        width: 200,
+        height: 200,
+        colorDark: '#000000',
+        colorLight: '#ffffff',
+        correctLevel: QRCode.CorrectLevel.H
+      });
+      const secretDiv = document.createElement('div');
+      secretDiv.style.marginTop = '16px';
+      secretDiv.style.fontSize = '12px';
+      secretDiv.style.color = '#666';
+      secretDiv.textContent = `Manual entry key: ${data.secret}`;
+      container.appendChild(secretDiv);
+    };
+    document.head.appendChild(qrCodeScript);
+  } catch (err) {
+    document.getElementById('qr-container').textContent = 'Error loading QR code: ' + err.message;
+  }
+}
+
+function renderTwoFactorSettings() {
+  const main = document.getElementById('main-area');
+  main.innerHTML = `
+    <div class="page-shell">
+      <section class="page-header">
+        <div>
+          <p class="eyebrow">SECURITY</p>
+          <h2>Enable Google Authenticator 2FA</h2>
+        </div>
+        <button class="button secondary small" id="back-to-dashboard-btn">Back</button>
+      </section>
+
+      <section class="panel-card">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">TWO-FACTOR AUTH</p>
+            <h3>Secure your admin login</h3>
+          </div>
+        </div>
+        <p>Scan the QR code below with Google Authenticator or another TOTP app, then enter the 6-digit code to enable 2FA for this admin account.</p>
+        <div id="admin-2fa-qr" style="text-align:center; margin: 20px 0; padding: 20px; background: #f5f5f5; border-radius: 8px; min-height: 280px;">Loading QR code...</div>
+        <div class="input-group">
+          <label for="admin-setup-code">Verification Code</label>
+          <input id="admin-setup-code" type="text" inputmode="numeric" placeholder="000000" maxlength="6" />
+        </div>
+        <button class="button full" id="admin-enable-2fa-btn">Enable 2FA</button>
+      </section>
+    </div>
+  `;
+
+  document.getElementById('back-to-dashboard-btn').addEventListener('click', () => renderHome());
+
+  document.getElementById('admin-enable-2fa-btn').addEventListener('click', async () => {
+    const code = document.getElementById('admin-setup-code').value.trim();
+    const secret = document.getElementById('admin-2fa-qr').getAttribute('data-secret');
+    if (!code || code.length !== 6) return showAlert('Enter a valid 6-digit code');
+    if (!currentAdminId) return showAlert('Please sign in again to enable 2FA');
+
+    try {
+      const response = await fetchWithAuth('/api/admin/2fa/enable', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ adminId: currentAdminId, code, secret }),
+      });
+      const data = await readResponse(response);
+      if (!response.ok) throw new Error(data.error || 'Failed to enable 2FA');
+      createToast('2FA enabled successfully. Future logins will require Google Authenticator.', 'success');
+      setTimeout(() => renderHome(), 1200);
+    } catch (err) {
+      showAlert(err.message || 'Failed to enable 2FA');
+    }
+  });
+
+  loadAdminTwoFactorQRCode();
+}
+
+async function loadAdminTwoFactorQRCode() {
+  const container = document.getElementById('admin-2fa-qr');
+  if (!currentAdminId) {
+    container.textContent = 'Admin session not available.';
+    return;
+  }
+
+  try {
+    const response = await fetchWithAuth('/api/admin/2fa/setup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ adminId: currentAdminId }),
+    });
+    const data = await readResponse(response);
+    if (!response.ok) throw new Error(data.error || 'Failed to setup 2FA');
+
+    container.setAttribute('data-secret', data.secret);
+    const qrCodeScript = document.createElement('script');
+    qrCodeScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js';
+    qrCodeScript.onload = () => {
+      container.innerHTML = '';
+      new QRCode(container, {
+        text: data.otpauthUrl,
+        width: 220,
+        height: 220,
+        colorDark: '#111827',
+        colorLight: '#ffffff',
+        correctLevel: QRCode.CorrectLevel.H,
+      });
+      const secretDiv = document.createElement('div');
+      secretDiv.style.marginTop = '16px';
+      secretDiv.style.fontSize = '12px';
+      secretDiv.style.color = '#666';
+      secretDiv.textContent = `Manual entry key: ${data.secret}`;
+      container.appendChild(secretDiv);
+    };
+    document.head.appendChild(qrCodeScript);
+  } catch (err) {
+    container.textContent = 'Error loading QR code: ' + err.message;
+  }
 }
 
 function updateNavActive() {
@@ -170,12 +624,6 @@ function renderApp() {
           <button class="nav-item" data-nav="wallet">Add Wallet Balance</button>
           <button class="nav-item" data-nav="payment">Payment Details</button>
         </nav>
-
-        <div class="sidebar-card">
-          <p class="eyebrow">Security</p>
-          <h3>Protected operations</h3>
-          <p>Every action requires admin confirmation and audit-ready logging.</p>
-        </div>
       </aside>
 
       <div class="main-panel">
@@ -193,7 +641,20 @@ function renderApp() {
               <input id="main-search" type="text" placeholder="Search users or requests" />
             </label>
             <button class="icon-button" id="theme-toggle">☀︎</button>
-            <button class="button secondary small" id="logout-btn">Logout</button>
+            <div class="profile-menu-container">
+              <button class="profile-button" id="profile-btn">
+                <svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+                  <circle cx="16" cy="16" r="15" stroke="currentColor" stroke-width="1.5"/>
+                  <circle cx="16" cy="11" r="4" fill="currentColor"/>
+                  <path d="M8 24c0-4.418 3.582-8 8-8s8 3.582 8 8" fill="currentColor" opacity="0.6"/>
+                </svg>
+              </button>
+              <div class="profile-dropdown" id="profile-dropdown">
+                <div class="dropdown-item" id="enable-2fa-menu-btn">🔐 Enable 2FA</div>
+                <div class="dropdown-divider"></div>
+                <div class="dropdown-item logout" id="logout-menu-btn">🚪 Logout</div>
+              </div>
+            </div>
           </div>
         </header>
 
@@ -213,12 +674,41 @@ function renderApp() {
     setTheme(nextTheme);
   });
 
-  document.getElementById('logout-btn').addEventListener('click', () => {
-    localStorage.removeItem('adminToken');
-    adminToken = '';
-    stopAutoRefresh();
-    renderLogin();
-  });
+  const profileBtn = document.getElementById('profile-btn');
+  const profileDropdown = document.getElementById('profile-dropdown');
+
+  if (profileBtn && profileDropdown) {
+    profileBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      profileDropdown.classList.toggle('show');
+    });
+
+    const closeDropdown = (e) => {
+      if (profileDropdown && !profileDropdown.contains(e.target) && e.target !== profileBtn) {
+        profileDropdown.classList.remove('show');
+      }
+    };
+    
+    document.addEventListener('click', closeDropdown);
+
+    profileDropdown.addEventListener('click', (e) => {
+      e.stopPropagation();
+    });
+
+    document.getElementById('logout-menu-btn').addEventListener('click', () => {
+      localStorage.removeItem('adminToken');
+      localStorage.removeItem('adminId');
+      adminToken = '';
+      currentAdminId = '';
+      stopAutoRefresh();
+      renderLogin();
+    });
+
+    document.getElementById('enable-2fa-menu-btn').addEventListener('click', () => {
+      profileDropdown.classList.remove('show');
+      renderTwoFactorSettings();
+    });
+  }
 
   document.querySelectorAll('.nav-item').forEach((button) => {
     button.addEventListener('click', () => renderMain(button.getAttribute('data-nav')));
@@ -342,11 +832,11 @@ async function renderHome() {
 
   try {
     const summaryRes = await fetchWithAuth('/api/admin/summary');
-    const summaryData = await summaryRes.json();
+    const summaryData = await readResponse(summaryRes);
     if (!summaryRes.ok) throw new Error(summaryData.error || 'Failed to load summary');
 
     const txRes = await fetchWithAuth('/api/admin/transactions');
-    const txData = await txRes.json();
+    const txData = await readResponse(txRes);
     if (!txRes.ok) throw new Error(txData.error || 'Failed to load transactions');
 
     const transactions = Array.isArray(txData.transactions) ? txData.transactions : [];
@@ -685,7 +1175,7 @@ async function loadPendingTransactions(search = '') {
                 <tr>
                   <td>${tx.user?.username || tx.userId}</td>
                   <td>${formatCurrency(tx.amount || 0)}</td>
-                  <td>${tx.proofUrl ? `<a href="${tx.proofUrl}" target="_blank">View proof</a>` : '—'}</td>
+                  <td>${tx.proofUrl ? `<button class="small-action" data-action="download-proof" data-id="${tx.id}">Download proof</button>` : '—'}</td>
                   <td>${formatDate(tx.createdAt)}</td>
                   <td><span class="status-pill pending">${tx.status}</span></td>
                   <td>
@@ -732,6 +1222,9 @@ async function loadPendingTransactions(search = '') {
     });
     document.querySelectorAll('[data-action="reject"]').forEach((button) => {
       button.addEventListener('click', () => handleVerify(button.getAttribute('data-id'), 'reject'));
+    });
+    document.querySelectorAll('[data-action="download-proof"]').forEach((button) => {
+      button.addEventListener('click', () => downloadProof(button.getAttribute('data-id')));
     });
   } catch (error) {
     showAlert(error.message || 'Could not load pending requests');
@@ -958,7 +1451,13 @@ async function renderPayment() {
         if (preview) preview.src = reader.result;
         else {
           const previewBox = document.querySelector('.file-preview');
-          previewBox.innerHTML = `<img id="qr-preview" src="${reader.result}" alt="qr" /><input id="s-qr" type="file" accept="image/*" />`;
+          const emptyState = previewBox.querySelector('.empty-state');
+          const image = document.createElement('img');
+          image.id = 'qr-preview';
+          image.alt = 'qr';
+          image.src = reader.result;
+          if (emptyState) emptyState.replaceWith(image);
+          else previewBox.prepend(image);
         }
       };
       reader.readAsDataURL(file);
@@ -1011,6 +1510,30 @@ async function handleVerify(id, action) {
   }
 }
 
+async function downloadProof(transactionId) {
+  if (!transactionId) return;
+
+  try {
+    const response = await fetchWithAuth(`/api/admin/download-proof?transactionId=${encodeURIComponent(transactionId)}`);
+    if (!response.ok) {
+      const data = await readResponse(response);
+      throw new Error(data.error || 'Failed to download proof');
+    }
+
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `payment-proof-${transactionId}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    showAlert(error.message || 'Failed to download proof');
+  }
+}
+
 function exportTable(rows, filename) {
   const headers = ['id', 'username', 'email', 'balance'];
   const csvRows = [headers.join(',')];
@@ -1030,10 +1553,12 @@ function exportTable(rows, filename) {
 
 async function verifyAdmin() {
   try {
-    const response = await fetchWithAuth('/api/admin/verify');
+    const response = await fetchWithAuth('/api/admin/verify-session');
     if (!response.ok) throw new Error('Not authorized');
     renderApp();
   } catch (err) {
+    localStorage.removeItem('adminToken');
+    adminToken = '';
     renderLogin();
   }
 }

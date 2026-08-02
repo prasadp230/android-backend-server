@@ -41,6 +41,18 @@ body {
 
 button, input, select, textarea { font: inherit; }
 
+.app-shell {
+  display: contents;
+}
+
+.app-header {
+  display: none;
+}
+
+.app-content {
+  display: contents;
+}
+
 #app-content { min-height: 100vh; }
 
 .auth-shell {
@@ -252,4 +264,98 @@ body.light-theme .auth-card { background: linear-gradient(135deg, #ffffff, #f8fb
   .toolbar { width: 100%; }
   .button, .button.secondary, .small-action { width: 100%; justify-content: center; }
   .auth-card { padding: 24px; }
+}
+
+/* Profile Menu Styles */
+.profile-menu-container {
+  position: relative;
+}
+
+.profile-button {
+  border: none;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(245, 158, 11, 0.15));
+  color: var(--accent);
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  transition: all 0.3s ease;
+}
+
+.profile-button:hover {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.3), rgba(245, 158, 11, 0.25));
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.profile-button svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.5;
+}
+
+.profile-dropdown {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin-top: 8px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+  overflow: hidden;
+  min-width: 180px;
+  display: none;
+  z-index: 1000;
+  animation: slideDown 0.2s ease-out;
+}
+
+.profile-dropdown.show {
+  display: block;
+}
+
+@keyframes slideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.dropdown-item {
+  padding: 12px 14px;
+  cursor: pointer;
+  color: var(--text);
+  transition: all 0.2s ease;
+  border: none;
+  background: transparent;
+  width: 100%;
+  text-align: left;
+  font-size: 0.95rem;
+}
+
+.dropdown-item:hover {
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.dropdown-item.logout:hover {
+  background: rgba(248, 113, 113, 0.12);
+  color: #f87171;
+}
+
+.dropdown-divider {
+  height: 1px;
+  background: var(--border);
+  margin: 0;
+}
+
+body.light-theme .profile-dropdown {
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.08);
 }

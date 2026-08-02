@@ -7,6 +7,7 @@ const {
   calculateTotalProfit,
   calculateDailyProfit,
   roundToTwo,
+  getIndiaMinutes,
 } = require('./investmentEarnings');
 
 function buildPortfolioPlan(transaction) {
@@ -23,6 +24,12 @@ function buildPortfolioPlan(transaction) {
 
   const purchasedAt = transaction.investmentStartAt ? new Date(transaction.investmentStartAt) : new Date(transaction.createdAt);
   const expiresAt = transaction.investmentEndAt ? new Date(transaction.investmentEndAt) : new Date(details.expiresAt || purchasedAt);
+  const amount = Number(transaction.amount || 0);
+  const expectedReturn = Number(transaction.expectedReturn || 0);
+  const returnPercent = Number(transaction.returnPercent || details.returnPercent || (amount && expectedReturn ? ((expectedReturn - amount) / amount) * 100 : 0));
+  const totalProfit = Number(transaction.totalProfit ?? details.totalProfit ?? Math.max(expectedReturn - amount, 0));
+  const workingDays = Number(transaction.workingDays || details.workingDays || 30);
+  const dailyProfit = Number(transaction.dailyProfit ?? details.dailyProfit ?? (workingDays ? totalProfit / workingDays : 0));
 
   const investmentStatus = transaction.investmentStatus || 'Active';
   const availableActions = investmentStatus === 'Completed'
@@ -35,18 +42,18 @@ function buildPortfolioPlan(transaction) {
     id: transaction.investmentPlanId || transaction.id,
     planName: transaction.investmentName || details.planName || 'Investment Plan',
     planType: details.planType || 'equity',
-    amount: Number(transaction.amount || 0),
+    amount,
     amountLabel: details.amountLabel || `₹${Number(transaction.amount || 0).toLocaleString('en-IN')}`,
     returnLabel: details.returnLabel || 'Up to 0%',
-    returnPercent: Number(transaction.returnPercent || details.returnPercent || 0),
+    returnPercent,
     durationLabel: transaction.investmentDuration || details.durationLabel || '30 Working Days',
-    totalReturn: Number(transaction.expectedReturn || 0),
-    totalProfit: Number(transaction.totalProfit || details.totalProfit || 0),
-    dailyProfit: Number(transaction.dailyProfit || details.dailyProfit || 0),
+    totalReturn: expectedReturn || amount + totalProfit,
+    totalProfit,
+    dailyProfit,
     premium: Boolean(details.premium),
     purchasedAt: purchasedAt.toISOString(),
     expiresAt: expiresAt.toISOString(),
-    workingDays: Number(transaction.workingDays || details.workingDays || 0),
+    workingDays,
     creditedEarnings: Number(transaction.creditedEarnings || 0),
     investmentStatus,
     availableActions,
@@ -68,7 +75,11 @@ async function purchaseInvestment({
 }) {
   const investmentAmount = Number(amount || 0);
   const returnPct = Number(returnPercent || 0);
-  const investmentStartAt = toIndiaMidnight(new Date());
+  const purchaseTime = new Date();
+  const purchaseDay = toIndiaMidnight(purchaseTime);
+  const investmentStartAt = getIndiaMinutes(purchaseTime) >= 15 * 60
+    ? new Date(purchaseDay.getTime() + 24 * 60 * 60 * 1000)
+    : purchaseDay;
   const workingDays = 30;
   const investmentEndAt = await getTradingEndDateForWorkingDays(investmentStartAt, workingDays);
   const tradingDates = await getTradingDates(investmentStartAt, investmentEndAt);
@@ -87,7 +98,7 @@ async function purchaseInvestment({
         id: crypto.randomBytes(16).toString('hex'),
         type: 'investment',
         amount: investmentAmount,
-        status: 'completed',
+        status: 'successful',
         description: `Purchased ${planName || 'Investment Plan'}`,
         transactionId: `INV-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         userId,
@@ -142,7 +153,11 @@ async function reinvestInvestment({ userId, investmentId }) {
   const planName = investment.investmentName || details.planName || 'Investment Plan';
   const planType = details.planType || 'equity';
   const planDurationLabel = investment.investmentDuration || details.durationLabel || '30 Working Days';
-  const investmentStartAt = toIndiaMidnight(new Date());
+  const purchaseTime = new Date();
+  const purchaseDay = toIndiaMidnight(purchaseTime);
+  const investmentStartAt = getIndiaMinutes(purchaseTime) >= 15 * 60
+    ? new Date(purchaseDay.getTime() + 24 * 60 * 60 * 1000)
+    : purchaseDay;
   const workingDays = investment.investmentDurationDays || details.workingDays || 30;
   const investmentEndAt = await getTradingEndDateForWorkingDays(investmentStartAt, workingDays);
   const tradingDates = await getTradingDates(investmentStartAt, investmentEndAt);
@@ -155,7 +170,7 @@ async function reinvestInvestment({ userId, investmentId }) {
       id: crypto.randomBytes(16).toString('hex'),
       type: 'investment',
       amount: reinvestAmount,
-      status: 'completed',
+      status: 'successful',
       description: `Reinvested ${planName}`,
       transactionId: `REINVEST-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       userId,
