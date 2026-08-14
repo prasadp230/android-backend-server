@@ -11,7 +11,8 @@ const nodemailer = require('nodemailer');
 const axios = require('axios');
 const IORedis = require('ioredis');
 const { authenticator } = require('otplib');
-const { getPortfolioSummaryForUser, claimPendingWeekEarnings } = require('./services/investmentEarnings');
+const { getPortfolioSummaryForUser, claimPendingWeekEarnings, processDailyInvestmentEarnings } = require('./services/investmentEarnings');
+const cron = require('node-cron');
 
 const REDIS_URL = process.env.REDIS_URL || process.env.REDIS || null;
 const UPSTASH_REDIS_REST_URL = process.env.UPSTASH_REDIS_REST_URL || null;
@@ -93,6 +94,22 @@ async function preloadRedisState() {
 }
 
 preloadRedisState().catch(() => {});
+
+// Schedule daily earnings processing at 16:05 IST (run after market close)
+try {
+  cron.schedule('5 16 * * *', async () => {
+    try {
+      console.log('[cron] running daily earnings processor (16:05 IST)');
+      await processDailyInvestmentEarnings();
+      console.log('[cron] daily earnings processor finished');
+    } catch (e) {
+      console.error('[cron] daily earnings processor failed', e?.stack || e);
+    }
+  }, { timezone: 'Asia/Kolkata' });
+  console.log('[cron] scheduled daily earnings processor at 16:05 IST');
+} catch (e) {
+  console.warn('[cron] failed to schedule daily earnings processor', e?.message || e);
+}
 
 async function cacheGet(key) {
   if (!redisClient) return null;
@@ -547,9 +564,15 @@ function getAuthToken(req) {
 async function getSessionFromRequest(req) {
   const token = getAuthToken(req);
   if (!token) return null;
-  const session = await prisma.session.findUnique({ where: { token } });
-  if (!session || session.expiresAt < new Date()) return null;
-  return session;
+  try {
+    const session = await prisma.session.findUnique({ where: { token } });
+    if (!session || session.expiresAt < new Date()) return null;
+    return session;
+  } catch (err) {
+    console.error('[getSessionFromRequest] database error', err?.message || err);
+    // If DB is temporarily unreachable, treat as no session rather than crashing
+    return null;
+  }
 }
 
 const TOTP_ISSUER = 'Upward Investments';
@@ -782,14 +805,27 @@ app.post('/api/admin/add-balance', async (req, res) => {
   if (!userId || !numeric) return res.status(400).json({ error: 'userId and amount are required' });
 
   try {
-    const user = await prisma.user.update({ where: { id: userId }, data: { balance: { increment: numeric } } });
-    await prisma.transaction.create({ data: { id: createId(), user: { connect: { id: userId } }, type: 'admin_adjust', amount: numeric, status: 'completed', description: `Admin: ${reason || 'adjustment'}`, transactionId: `ADM-${Date.now()}` } });
-    await cacheUserProfile(user).catch(() => {});
-    await cacheUserWalletBalance(user).catch(() => {});
-    return res.json({ message: 'Balance updated', balance: user.balance });
+    // Perform update and transaction creation atomically
+    const result = await prisma.$transaction(async (tx) => {
+      const updated = await tx.user.update({ where: { id: userId }, data: { balance: { increment: numeric } } });
+      const txn = await tx.transaction.create({ data: { id: createId(), user: { connect: { id: userId } }, type: 'admin_adjust', amount: numeric, status: 'completed', description: `Admin: ${reason || 'adjustment'}`, transactionId: `ADM-${Date.now()}` } });
+      return { updated, txn };
+    });
+
+    // Warm caches asynchronously (do not fail the request if caching errors occur)
+    void Promise.all([
+      cacheUserProfile(result.updated).catch(() => {}),
+      cacheUserWalletBalance(result.updated).catch(() => {}),
+    ]).catch(() => {});
+
+    return res.json({ message: 'Balance updated', balance: result.updated.balance, transactionId: result.txn.transactionId });
   } catch (err) {
     console.error('[admin/add-balance] error', err?.message || err);
-    return res.status(500).json({ error: 'Unable to update balance' });
+    // Prisma common errors mapping
+    if (err && err.code === 'P2025') {
+      return res.status(404).json({ error: 'User not found' });
+    }
+    return res.status(500).json({ error: err?.message || 'Unable to update balance' });
   }
 });
 
@@ -842,7 +878,12 @@ app.post('/api/admin/verify-transaction', async (req, res) => {
   if (!transactionId || !action) return res.status(400).json({ error: 'transactionId and action are required' });
 
   try {
-    const txn = await prisma.transaction.findUnique({ where: { transactionId } });
+    // Accept either external `transactionId` (payment gateway id) or internal `id`.
+    let txn = await prisma.transaction.findUnique({ where: { transactionId } });
+    if (!txn) {
+      // Try treating the provided value as the internal `id` primary key.
+      txn = await prisma.transaction.findUnique({ where: { id: transactionId } });
+    }
     if (!txn) return res.status(404).json({ error: 'Transaction not found' });
 
     if (action === 'approve') {
@@ -871,7 +912,11 @@ app.get('/api/admin/download-proof', async (req, res) => {
   if (!transactionId) return res.status(400).json({ error: 'transactionId is required' });
 
   try {
-    const txn = await prisma.transaction.findUnique({ where: { transactionId } });
+    // Accept either external `transactionId` (payment gateway id) or internal `id`.
+    let txn = await prisma.transaction.findUnique({ where: { transactionId } });
+    if (!txn) {
+      txn = await prisma.transaction.findUnique({ where: { id: transactionId } });
+    }
     if (!txn) return res.status(404).json({ error: 'Transaction not found' });
     const proof = txn.proofUrl;
     if (!proof) return res.status(404).json({ error: 'No proof available' });
