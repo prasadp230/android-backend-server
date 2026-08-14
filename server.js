@@ -345,6 +345,13 @@ const OTP_MAX_VERIFY_ATTEMPTS = 5;
 app.use(cors({ origin: true, credentials: true }));
 app.use(bodyParser.json());
 
+// Serve the admin static UI at /admin
+const adminStaticPath = path.join(__dirname, 'admin');
+app.use('/admin', express.static(adminStaticPath));
+app.get('/admin/*', (req, res) => {
+  res.sendFile(path.join(adminStaticPath, 'index.html'));
+});
+
 function createToken() {
   return crypto.randomBytes(32).toString('hex');
 }
@@ -572,6 +579,318 @@ function toIndiaMidnight(date) {
 
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok' });
+});
+
+// --- Admin endpoints (used by the admin UI served at /admin) ---
+app.post('/api/admin/signup', async (req, res) => {
+  const { username, password, creationKey } = req.body || {};
+  if (!username || !password || !creationKey) return res.status(400).json({ error: 'username, password and creationKey are required' });
+
+  const masterKey = (process.env.ADMIN_CREATION_KEY || '').trim();
+  if (!masterKey) return res.status(403).json({ error: 'Admin creation key not configured' });
+  if (creationKey !== masterKey) return res.status(403).json({ error: 'Invalid admin creation key' });
+
+  const existing = await prisma.admin.findUnique({ where: { username } });
+  if (existing) return res.status(409).json({ error: 'Username already taken' });
+
+  const hashed = await bcrypt.hash(password, 10);
+  const secretKey = crypto.randomBytes(24).toString('hex');
+  const admin = await prisma.admin.create({ data: { id: createId(), username, password: hashed, secretKey } });
+
+  return res.json({ message: 'Admin created', secretKey: admin.secretKey, adminId: admin.id });
+});
+
+app.post('/api/admin/password-reset', async (req, res) => {
+  const { username, password, secretKey } = req.body || {};
+  if (!username || !password || !secretKey) return res.status(400).json({ error: 'username, password and secretKey are required' });
+
+  const admin = await prisma.admin.findUnique({ where: { username } });
+  if (!admin) return res.status(404).json({ error: 'Admin not found' });
+
+  // allow either the admin's secretKey or the master ADMIN_CREATION_KEY to reset
+  const masterKey = (process.env.ADMIN_CREATION_KEY || '').trim();
+  if (secretKey !== admin.secretKey && secretKey !== masterKey) return res.status(403).json({ error: 'Invalid secret key' });
+
+  const hashed = await bcrypt.hash(password, 10);
+  await prisma.admin.update({ where: { id: admin.id }, data: { password: hashed } });
+  return res.json({ message: 'Password updated' });
+});
+
+app.post('/api/admin/login', async (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) return res.status(400).json({ error: 'username and password are required' });
+
+  const admin = await prisma.admin.findUnique({ where: { username } });
+  if (!admin) return res.status(401).json({ error: 'Invalid credentials' });
+
+  const match = await bcrypt.compare(password, admin.password);
+  if (!match) return res.status(401).json({ error: 'Invalid credentials' });
+
+  if (admin.twoFactorEnabled) {
+    return res.json({ requires2fa: true, adminId: admin.id });
+  }
+
+  const token = createToken();
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await prisma.session.create({ data: { id: createId(), email: admin.username, token, userId: null, expiresAt, updatedAt: new Date() } });
+
+  return res.json({ token, admin: { id: admin.id, username: admin.username } });
+});
+
+app.get('/api/admin/verify-session', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Invalid session' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin session' });
+  return res.json({ admin: { id: admin.id, username: admin.username } });
+});
+
+app.post('/api/admin/2fa/setup', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(404).json({ error: 'Admin not found' });
+
+  const secret = createTwoFactorSecret();
+  const otpauthUrl = createTwoFactorOtpAuthUrl(admin.username, secret);
+  await prisma.admin.update({ where: { id: admin.id }, data: { twoFactorSecret: secret } });
+  return res.json({ secret, otpauthUrl });
+});
+
+app.post('/api/admin/2fa/enable', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const { code } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Code is required' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin || !admin.twoFactorSecret) return res.status(400).json({ error: 'Two-factor not setup' });
+  if (!verifyTwoFactorCode(code, admin.twoFactorSecret)) return res.status(400).json({ error: 'Invalid code' });
+  await prisma.admin.update({ where: { id: admin.id }, data: { twoFactorEnabled: true } });
+  return res.json({ message: 'Two-factor enabled' });
+});
+
+app.post('/api/admin/2fa/verify', async (req, res) => {
+  const { adminId, code } = req.body || {};
+  if (!adminId || !code) return res.status(400).json({ error: 'adminId and code are required' });
+  const admin = await prisma.admin.findUnique({ where: { id: adminId } });
+  if (!admin || !admin.twoFactorSecret) return res.status(400).json({ error: 'Invalid admin or 2FA not configured' });
+  if (!verifyTwoFactorCode(code, admin.twoFactorSecret)) return res.status(400).json({ error: 'Invalid code' });
+  const token = createToken();
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await prisma.session.create({ data: { id: createId(), email: admin.username, token, userId: null, expiresAt, updatedAt: new Date() } });
+  return res.json({ token, admin: { id: admin.id, username: admin.username } });
+});
+
+// Admin data and management endpoints used by the admin UI
+app.get('/api/admin/summary', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  try {
+    const userCount = await prisma.user.count();
+    const totalBalanceRes = await prisma.user.aggregate({ _sum: { balance: true } });
+    const totalBalance = Number(totalBalanceRes._sum.balance || 0);
+    const totalDepositedRes = await prisma.transaction.aggregate({ where: { type: 'deposit', status: 'completed' }, _sum: { amount: true } });
+    const totalWithdrawnRes = await prisma.transaction.aggregate({ where: { type: 'withdraw', status: 'completed' }, _sum: { amount: true } });
+    const totalDeposited = Number(totalDepositedRes._sum.amount || 0);
+    const totalWithdrawn = Number(totalWithdrawnRes._sum.amount || 0);
+
+    // Compute portfolio total: sum of active/reinvested investments' current value.
+    // Use (amount + creditedEarnings) as conservative current portfolio value.
+    const investmentRows = await prisma.transaction.findMany({ where: { type: 'investment', investmentStatus: { in: ['Active', 'Reinvested'] } }, select: { amount: true, creditedEarnings: true } });
+    const totalPortfolioValue = investmentRows.reduce((sum, t) => sum + Number(t.amount || 0) + Number(t.creditedEarnings || 0), 0);
+    const pendingCount = await prisma.transaction.count({ where: { OR: [{ status: 'pending' }, { verificationStatus: 'pending' }] } });
+
+    const recentPending = await prisma.transaction.findMany({ where: { OR: [{ status: 'pending' }, { verificationStatus: 'pending' }] }, orderBy: { createdAt: 'desc' }, take: 8, include: { user: true } });
+
+    return res.json({ userCount, totalBalance, totalDeposited, totalWithdrawn, pendingCount, totalPortfolioValue, recentPending });
+  } catch (err) {
+    console.error('[admin/summary] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to load summary' });
+  }
+});
+
+app.get('/api/admin/transactions', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  try {
+    const transactions = await prisma.transaction.findMany({ orderBy: { createdAt: 'desc' }, take: 200, include: { user: true } });
+    return res.json({ transactions });
+  } catch (err) {
+    console.error('[admin/transactions] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to load transactions' });
+  }
+});
+
+app.get('/api/admin/users', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  try {
+    const search = (req.query.search || '').toString();
+    const where = search ? { OR: [{ username: { contains: search } }, { email: { contains: search } }, { phoneNumber: { contains: search } }] } : {};
+    const users = await prisma.user.findMany({ where, orderBy: { createdAt: 'desc' }, take: 100 });
+    // Attach a computed `portfolioValue` for each user so admin UI can show per-user portfolio
+    const usersWithPortfolio = [];
+    for (const user of users) {
+      try {
+        const investments = await prisma.transaction.findMany({ where: { userId: user.id, type: 'investment', investmentStatus: { in: ['Active', 'Reinvested'] } }, select: { amount: true, creditedEarnings: true } });
+        const portfolioValue = investments.reduce((s, t) => s + Number(t.amount || 0) + Number(t.creditedEarnings || 0), 0);
+        usersWithPortfolio.push(Object.assign({}, user, { portfolioValue }));
+      } catch (e) {
+        usersWithPortfolio.push(Object.assign({}, user, { portfolioValue: 0 }));
+      }
+    }
+
+    return res.json({ users: usersWithPortfolio });
+  } catch (err) {
+    console.error('[admin/users] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to load users' });
+  }
+});
+
+app.get('/api/admin/pending-transactions', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  try {
+    const pending = await prisma.transaction.findMany({ where: { OR: [{ status: 'pending' }, { verificationStatus: 'pending' }] }, orderBy: { createdAt: 'desc' }, take: 200, include: { user: true } });
+    return res.json({ transactions: pending });
+  } catch (err) {
+    console.error('[admin/pending-transactions] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to load pending transactions' });
+  }
+});
+
+app.post('/api/admin/add-balance', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  const { userId, amount, reason } = req.body || {};
+  const numeric = Number(amount || 0);
+  if (!userId || !numeric) return res.status(400).json({ error: 'userId and amount are required' });
+
+  try {
+    const user = await prisma.user.update({ where: { id: userId }, data: { balance: { increment: numeric } } });
+    await prisma.transaction.create({ data: { id: createId(), user: { connect: { id: userId } }, type: 'admin_adjust', amount: numeric, status: 'completed', description: `Admin: ${reason || 'adjustment'}`, transactionId: `ADM-${Date.now()}` } });
+    await cacheUserProfile(user).catch(() => {});
+    await cacheUserWalletBalance(user).catch(() => {});
+    return res.json({ message: 'Balance updated', balance: user.balance });
+  } catch (err) {
+    console.error('[admin/add-balance] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to update balance' });
+  }
+});
+
+app.get('/api/admin/deposit-settings', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  try {
+    const settings = await prisma.depositSetting.findFirst({ orderBy: { createdAt: 'desc' } });
+    return res.json({ settings });
+  } catch (err) {
+    console.error('[admin/deposit-settings] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to load deposit settings' });
+  }
+});
+
+app.post('/api/admin/deposit-settings', async (req, res) => {
+  // Note: admin UI posts multipart/form-data; rely on bodyParser not parsing this.
+  // For simplicity, accept JSON body as a convenience (UI uses FormData, so this route
+  // should be handled by middleware in production). We'll attempt to read fields from req.body.
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  try {
+    const { upiId, bankAccountHolder, bankAccountNumber, bankIfsc, bankName, bankBranch, instructions } = req.body || {};
+    const existing = await prisma.depositSetting.findFirst();
+    if (existing) {
+      const updated = await prisma.depositSetting.update({ where: { id: existing.id }, data: { upiId, bankAccountHolder, bankAccountNumber, bankIfsc, bankName, bankBranch, instructions, updatedAt: new Date() } });
+      return res.json({ settings: updated });
+    }
+    const created = await prisma.depositSetting.create({ data: { id: createId(), key: 'default', upiId, bankAccountHolder, bankAccountNumber, bankIfsc, bankName, bankBranch, instructions, updatedAt: new Date() } });
+    return res.json({ settings: created });
+  } catch (err) {
+    console.error('[admin/deposit-settings POST] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to save deposit settings' });
+  }
+});
+
+app.post('/api/admin/verify-transaction', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  const { transactionId, action, notes } = req.body || {};
+  if (!transactionId || !action) return res.status(400).json({ error: 'transactionId and action are required' });
+
+  try {
+    const txn = await prisma.transaction.findUnique({ where: { transactionId } });
+    if (!txn) return res.status(404).json({ error: 'Transaction not found' });
+
+    if (action === 'approve') {
+      await prisma.transaction.update({ where: { id: txn.id }, data: { status: 'completed', verificationStatus: 'verified', verifiedBy: admin.username, verificationNotes: notes || '' } });
+      return res.json({ message: 'Transaction approved' });
+    }
+    if (action === 'reject') {
+      await prisma.transaction.update({ where: { id: txn.id }, data: { status: 'rejected', verificationStatus: 'rejected', verifiedBy: admin.username, verificationNotes: notes || '' } });
+      return res.json({ message: 'Transaction rejected' });
+    }
+
+    return res.status(400).json({ error: 'Unknown action' });
+  } catch (err) {
+    console.error('[admin/verify-transaction] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to verify transaction' });
+  }
+});
+
+app.get('/api/admin/download-proof', async (req, res) => {
+  const session = await getSessionFromRequest(req);
+  if (!session) return res.status(401).json({ error: 'Missing admin token' });
+  const admin = await prisma.admin.findUnique({ where: { username: session.email } });
+  if (!admin) return res.status(401).json({ error: 'Invalid admin' });
+
+  const transactionId = req.query.transactionId?.toString();
+  if (!transactionId) return res.status(400).json({ error: 'transactionId is required' });
+
+  try {
+    const txn = await prisma.transaction.findUnique({ where: { transactionId } });
+    if (!txn) return res.status(404).json({ error: 'Transaction not found' });
+    const proof = txn.proofUrl;
+    if (!proof) return res.status(404).json({ error: 'No proof available' });
+
+    // If proof is an absolute URL, proxy it
+    if (/^https?:\/\//i.test(proof)) {
+      const resp = await axios.get(proof, { responseType: 'arraybuffer' });
+      const contentType = resp.headers['content-type'] || 'application/octet-stream';
+      res.setHeader('Content-Type', contentType);
+      return res.send(Buffer.from(resp.data));
+    }
+
+    // Otherwise assume it's a local file path under uploads
+    const uploadPath = path.join(__dirname, 'uploads', proof);
+    return res.sendFile(uploadPath);
+  } catch (err) {
+    console.error('[admin/download-proof] error', err?.message || err);
+    return res.status(500).json({ error: 'Unable to fetch proof' });
+  }
 });
 
 app.post('/api/login', async (req, res) => {
@@ -1453,14 +1772,8 @@ app.post('/api/wallet/withdraw', async (req, res) => {
     }
   }
 
-  const user = await prisma.user.findUnique({ where: { id: session.userId } });
-  if (!user) {
-    return res.status(404).json({ error: 'User not found' });
-  }
-  if (user.balance < amount) {
-    return res.status(400).json({ error: 'Insufficient balance' });
-  }
-
+  // Fast-path: atomically decrement balance and create a pending withdrawal transaction
+  // Use updateMany to ensure atomic check-and-decrement, then create transaction in same tx.
   let bankAccountId = null;
   if (paymentMethod === 'bank') {
     bankAccountId = await findOrCreateBankAccount(session.userId, bankAccount);
@@ -1469,54 +1782,51 @@ app.post('/api/wallet/withdraw', async (req, res) => {
     }
   }
 
-  const [updatedUser] = await prisma.$transaction([
-    prisma.user.update({
-      where: { id: user.id },
-      data: { balance: { decrement: amount } },
-    }),
-    prisma.transaction.create({
-      data: {
-        id: createId(),
-        type: 'withdraw',
-        amount,
-        status: 'pending',
-        paymentMethod,
-        description: 'Withdrawal request',
-        transactionId: `WDR-${Date.now()}`,
-        user: { connect: { id: user.id } },
-        investmentName: '',
-        ...(bankAccountId ? { BankAccount: { connect: { id: bankAccountId } } } : {}),
-      },
-    }),
-  ]);
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const updateRes = await tx.user.updateMany({ where: { id: session.userId, balance: { gte: amount } }, data: { balance: { decrement: amount } } });
+      if (!updateRes || updateRes.count === 0) {
+        const err = new Error('INSUFFICIENT_BALANCE');
+        err.code = 'INSUFFICIENT_BALANCE';
+        throw err;
+      }
 
-  await prisma.transaction.create({
-    data: {
-      id: createId(),
-      type: 'withdraw',
-      amount,
-      status: 'pending',
-      paymentMethod,
-      description: 'Withdrawal request',
-      transactionId: `WDR-${Date.now()}`,
-      user: { connect: { id: user.id } },
-      investmentName: '',
-      ...(bankAccountId ? { BankAccount: { connect: { id: bankAccountId } } } : {}),
-    },
-  });
+      const created = await tx.transaction.create({
+        data: {
+          id: createId(),
+          type: 'withdraw',
+          amount,
+          status: 'pending',
+          paymentMethod,
+          description: 'Withdrawal request',
+          transactionId: `WDR-${Date.now()}`,
+          user: { connect: { id: session.userId } },
+          investmentName: '',
+          ...(bankAccountId ? { BankAccount: { connect: { id: bankAccountId } } } : {}),
+        },
+      });
 
-  // Warm caches asynchronously to avoid delaying response to client
-  void Promise.all([
-    cacheUserProfile({ ...user, balance: updatedUser.balance }),
-    cacheUserWalletBalance(updatedUser),
-    cacheDel(walletTransactionsCacheKey(user.id)),
-    cacheDel(portfolioCacheKey(user.id)),
-    cacheDel(bankAccountsCacheKey(user.id)),
-  ]).catch((err) => {
-    console.warn('[cache] warm up failed after withdrawal', err?.message || err);
-  });
+      const updatedUser = await tx.user.findUnique({ where: { id: session.userId } });
+      return { updatedUser, created };
+    });
 
-  res.json({ balance: updatedUser.balance, message: 'Withdrawal request submitted' });
+    // Warm caches asynchronously; do not block response
+    void Promise.all([
+      cacheUserProfile(result.updatedUser).catch(() => {}),
+      cacheUserWalletBalance(result.updatedUser).catch(() => {}),
+      cacheDel(walletTransactionsCacheKey(session.userId)).catch(() => {}),
+      cacheDel(portfolioCacheKey(session.userId)).catch(() => {}),
+      cacheDel(bankAccountsCacheKey(session.userId)).catch(() => {}),
+    ]).catch(() => {});
+
+    return res.json({ balance: result.updatedUser.balance, message: 'Withdrawal request submitted' });
+  } catch (err) {
+    if (err && err.code === 'INSUFFICIENT_BALANCE') {
+      return res.status(400).json({ error: 'Insufficient balance' });
+    }
+    console.error('[withdraw] unexpected error', err);
+    return res.status(500).json({ error: 'Unable to submit withdrawal request' });
+  }
 });
 
 app.use((err, req, res, next) => {

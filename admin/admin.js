@@ -854,7 +854,8 @@ async function renderHome() {
     document.getElementById('stat-withdrawals').textContent = formatCurrency(summaryData.totalWithdrawn || 0);
     document.getElementById('stat-pending').textContent = Number(summaryData.pendingCount || 0).toLocaleString('en-IN');
     document.getElementById('stat-balance').textContent = formatCurrency(summaryData.totalBalance || 0);
-    document.getElementById('stat-portfolio').textContent = formatCurrency(summaryData.totalBalance || 0);
+    // Use totalPortfolioValue from server (fallback to 0)
+    document.getElementById('stat-portfolio').textContent = formatCurrency(summaryData.totalPortfolioValue || 0);
     document.getElementById('stat-today-deposits').textContent = formatCurrency(todaysDeposits.reduce((sum, tx) => sum + Number(tx.amount || 0), 0));
     document.getElementById('stat-today-withdrawals').textContent = formatCurrency(todaysWithdrawals.reduce((sum, tx) => sum + Number(tx.amount || 0), 0));
 
@@ -977,7 +978,7 @@ async function loadUsers(search = '') {
                 <td>${formatDate(user.createdAt)}</td>
                 <td><span class="status-pill approved">Active</span></td>
                 <td>${formatCurrency(user.balance || 0)}</td>
-                <td>${formatCurrency(user.balance || 0)}</td>
+                <td>${formatCurrency(user.portfolioValue || 0)}</td>
                 <td>
                   <div class="row-actions">
                     <button class="small-action" data-action="view" data-user-id="${user.id}" data-user-name="${encodeURIComponent(user.username || 'User')}">View</button>
@@ -1048,7 +1049,7 @@ function renderUserProfile(user) {
           </div>
           <div class="details-grid">
             <div><span class="detail-label">Wallet balance</span><strong>${formatCurrency(user.balance || 0)}</strong></div>
-            <div><span class="detail-label">Portfolio value</span><strong>${formatCurrency(user.balance || 0)}</strong></div>
+            <div><span class="detail-label">Portfolio value</span><strong>${formatCurrency(user.portfolioValue || 0)}</strong></div>
             <div><span class="detail-label">Total deposits</span><strong>${formatCurrency(0)}</strong></div>
             <div><span class="detail-label">Total withdrawals</span><strong>${formatCurrency(0)}</strong></div>
           </div>
