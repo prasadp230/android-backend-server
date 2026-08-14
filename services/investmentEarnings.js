@@ -355,7 +355,9 @@ async function processDailyInvestmentEarnings() {
   }
 
   try {
-    if (getIndiaMinutes() < 15 * 60) {
+    // Only run after 00:15 India time to avoid running at midnight before trades settle.
+    // `getIndiaMinutes()` returns minutes since midnight in India (0-1439).
+    if (getIndiaMinutes() < 15) {
       return;
     }
 
@@ -389,7 +391,26 @@ async function processDailyInvestmentEarnings() {
 
         const dailyProfit = calculateDailyProfit(totalProfit, workingDays);
         const lastTradingDate = tradingDates[tradingDates.length - 1];
-        const eligibleDates = tradingDates.filter((date) => date.getTime() <= todayIndia.getTime());
+        // Business rules:
+        // - Earnings are credited for a trading date only after 16:00 IST on that date.
+        // - If a user buys a plan after 14:00 IST on a trading day, they are not eligible for that day's earnings
+        //   (they'll start getting earnings from the next trading day).
+        const currentIndiaMinutes = getIndiaMinutes(); // minutes since midnight IST now
+        const purchaseDate = investment.investmentStartAt ? new Date(investment.investmentStartAt) : new Date(investment.createdAt);
+        const purchaseMinutes = getIndiaMinutes(purchaseDate);
+        const sameDayPurchaseAllowed = purchaseMinutes < 14 * 60; // before 14:00 IST
+        const sameDayCreditAllowed = currentIndiaMinutes >= 16 * 60; // after 16:00 IST
+
+        const eligibleDates = tradingDates.filter((date) => {
+          const t = date.getTime();
+          if (t < todayIndia.getTime()) return true; // past trading dates always eligible
+          if (t === todayIndia.getTime()) {
+            // only include today if it's after 16:00 IST AND the purchase was before 14:00 IST
+            return sameDayCreditAllowed && sameDayPurchaseAllowed;
+          }
+          return false; // future dates not eligible
+        });
+
         if (!eligibleDates.length) continue;
 
         const existingEarnings = await prisma.investmentEarning.findMany({

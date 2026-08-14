@@ -1180,13 +1180,13 @@ async function loadPendingTransactions(search = '') {
                 <tr>
                   <td>${tx.user?.username || tx.userId}</td>
                   <td>${formatCurrency(tx.amount || 0)}</td>
-                  <td>${tx.proofUrl ? `<button class="small-action" data-action="download-proof" data-id="${tx.id}">Download proof</button>` : '—'}</td>
+                  <td>${tx.proofUrl ? `<button class="small-action" data-action="download-proof" data-id="${tx.transactionId || tx.id}">Download proof</button>` : '—'}</td>
                   <td>${formatDate(tx.createdAt)}</td>
                   <td><span class="status-pill pending">${tx.status}</span></td>
                   <td>
                     <div class="row-actions">
-                      <button class="small-action" data-action="approve" data-id="${tx.id}">Approve</button>
-                      <button class="small-action warn" data-action="reject" data-id="${tx.id}">Reject</button>
+                      <button class="small-action" data-action="approve" data-id="${tx.transactionId || tx.id}">Approve</button>
+                      <button class="small-action warn" data-action="reject" data-id="${tx.transactionId || tx.id}">Reject</button>
                     </div>
                   </td>
                 </tr>
@@ -1210,8 +1210,8 @@ async function loadPendingTransactions(search = '') {
                   <td><span class="status-pill pending">${tx.status}</span></td>
                   <td>
                     <div class="row-actions">
-                      <button class="small-action" data-action="approve" data-id="${tx.id}">Approve</button>
-                      <button class="small-action warn" data-action="reject" data-id="${tx.id}">Reject</button>
+                      <button class="small-action" data-action="approve" data-id="${tx.transactionId || tx.id}">Approve</button>
+                      <button class="small-action warn" data-action="reject" data-id="${tx.transactionId || tx.id}">Reject</button>
                     </div>
                   </td>
                 </tr>
@@ -1379,7 +1379,11 @@ function showWalletForm(user) {
       if (!res.ok) {
         throw new Error(data.error || data.message || `Adjustment failed (${data.status || res.status})`);
       }
-      createToast('Wallet adjustment completed.', 'success');
+      createToast(data.message || 'Wallet adjustment completed.', 'success');
+      // Optionally show updated balance in an alert briefly
+      if (typeof data.balance !== 'undefined') {
+        showAlert(`New balance: ${formatCurrency(data.balance)}`, 'ok');
+      }
       renderWallet(user.id, user.username);
     } catch (error) {
       showAlert(error.message || 'Wallet adjustment failed');
